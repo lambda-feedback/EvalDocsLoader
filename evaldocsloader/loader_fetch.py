@@ -1,7 +1,7 @@
 import os
 import logging
 import threading
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from typing import Dict, Optional, List, Any, Tuple, Callable, Set
 
 from github.ContentFile import ContentFile
@@ -332,8 +332,12 @@ class _MarkdownLinkCollector(BaseRenderer):
         super().__init__()
         self._links = []
         self._generate_link = generate_link
-        # TODO: add all other tokens supported by the MarkdownRenderer
+        # tokens the MarkdownRenderer adds on top of the BaseRenderer's
         self.render_map["BlankLine"] = self.render_blank_line
+        self.render_map["HtmlBlock"] = self.render_html
+        self.render_map["HtmlSpan"] = self.render_html
+        self.render_map["LinkReferenceDefinitionBlock"] = self.render_inner
+        self.render_map["LinkReferenceDefinition"] = self.render_link_reference_definition
     
     def render_inner(self, token: mistletoe.token.Token) -> mistletoe.token.Token:
         if token.children:
@@ -357,12 +361,23 @@ class _MarkdownLinkCollector(BaseRenderer):
         token.target = self._collect_link(token.target)
         return super().render_link(token)
     
+    def render_link_reference_definition(
+        self, token: mistletoe.markdown_renderer.LinkReferenceDefinition
+    ) -> mistletoe.markdown_renderer.LinkReferenceDefinition:
+        token.dest = self._collect_link(token.dest)
+        return token
+
     def render_blank_line(self, token: mistletoe.markdown_renderer.BlankLine) -> mistletoe.markdown_renderer.BlankLine:
         return token
-    
-    def _collect_link(self, link_url: str) -> None:
-        # only fetch relative links
-        if link_url.startswith("http"):
+
+    def render_html(self, token: mistletoe.token.Token) -> mistletoe.token.Token:
+        # raw HTML is passed through unchanged; links inside it are not collected
+        return token
+
+    def _collect_link(self, link_url: str) -> str:
+        # only fetch relative links to files: leave absolute URLs (http:, mailto:, ...),
+        # protocol-relative URLs and anchors within the page unchanged
+        if urlparse(link_url).scheme or link_url.startswith(("//", "#")):
             return link_url
 
         out_link = self._generate_link(link_url)
