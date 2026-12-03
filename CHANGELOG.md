@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Documents containing raw HTML (e.g. `<details>` blocks) or link reference
+  definitions (`[label]: url`) are fetched instead of failing with `KeyError:
+  'HtmlBlock'` / `'LinkReferenceDefinitionBlock'` and being dropped from the site.
+  Raw HTML is passed through unchanged; reference definition targets are collected
+  like other links.
+- In-page anchors (`#section`), protocol-relative URLs and links with any URL scheme
+  (`mailto:`, ...) are left unchanged instead of being fetched as supplemental
+  files and rewritten to `<function>/#section`.
+
 ## 0.3.0
 
 - Switch distribution from PyPI to tagged GitHub Releases. Consumers install with a
