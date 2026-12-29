@@ -1,8 +1,10 @@
-import os
 import logging
+import os
+import posixpath
 import threading
+from collections import deque
 from urllib.parse import urljoin, urlparse
-from typing import Dict, Optional, List, Any, Tuple, Callable, Set
+from typing import Dict, Optional, List, Any, Tuple, Callable
 
 from github.ContentFile import ContentFile
 from github.Repository import Repository
@@ -32,7 +34,6 @@ class FetchDocsJob:
     _base_dir: str
     _link_out_dir: str
     _remote_docs_dir: Optional[str]
-    _visited_files: Set[str]
     _test_file: Optional[TestFile]
 
     def __init__(
@@ -51,7 +52,6 @@ class FetchDocsJob:
         self._base_dir = f"{category}_eval_function_docs"
         self._link_out_dir = os.path.join(self._out_dir, self._base_dir)
         self._remote_docs_dir = self._config.docs_dir
-        self._visited_files = set()
         self._test_file = None
 
     def fetch(self) -> DocsBundle:
@@ -60,7 +60,28 @@ class FetchDocsJob:
         os.mkdir(os.path.join(self._link_out_dir, self._config.name))
 
         self._fetch_test_file()
-        self._fetch_and_process_file(f"{self._category}.md", f"{self._config.name}.md", results)
+
+        # Visit each document at its shortest distance from the entry page so
+        # a longer route cannot consume the depth budget for a shared page.
+        entry = f"{self._category}.md"
+        pending = deque([(entry, 0)])
+        seen = {entry}
+        while pending:
+            path, level = pending.popleft()
+            if level > 4:
+                logger.warning(f"Reached maximum link depth for '{self._config.name}'")
+                continue
+            try:
+                links = self._fetch_and_process_file(path, results)
+            except Exception as e:
+                if path == entry:
+                    raise
+                logger.warning(f"Failed to fetch supplemental '{path}' for '{self._config.name}': {e}")
+                continue
+            for link in links:
+                if link not in seen:
+                    seen.add(link)
+                    pending.append((link, level + 1))
 
         return DocsBundle(
             main=results[0],
@@ -70,36 +91,28 @@ class FetchDocsJob:
     def _edit_url(self, file: ContentFile):
         return f"{self._repo.html_url}/blob/{self._repo.default_branch}/{file.path}"
 
+    def _output_path(self, remote_path: str) -> str:
+        # The entry page sits next to the directory of flattened supplementary files.
+        if remote_path == f"{self._category}.md":
+            return f"{self._config.name}.md"
+        return posixpath.join(self._config.name, remote_path.replace("/", "__"))
+
     def _fetch_and_process_file(
         self,
         remote_file_path: str,
-        out_file_path: str,
         results: List[DocsFile],
-        level: int = 0
-    ) -> None:
-        # if we have reached the maximum recursion depth, return
-        if level > 4:
-            logger.warning(f"Reached maximum recursion depth for '{self._config.name}'")
-            return
-
+    ) -> List[str]:
         # fetch file from the repository
         file = self._fetch_file(remote_file_path)
 
-        # if we have already visited this file, return
-        if file.path in self._visited_files:
-            return
-
-        # add the file to the visited files
-        self._visited_files.add(file.path)
-
         # set the global docs_dir for future use
         if not self._remote_docs_dir:
-            self._remote_docs_dir = os.path.dirname(file.path)
+            self._remote_docs_dir = posixpath.dirname(file.path)
 
-        out_file_path = os.path.join(self._base_dir, out_file_path)
+        out_file_path = os.path.normpath(os.path.join(self._base_dir, self._output_path(remote_file_path)))
 
         # process the file and get children
-        out_data, links = self._process_file(file)
+        out_data, links = self._process_file(file, remote_file_path)
 
         # write the file to the output directory
         out_path = os.path.join(self._out_dir, out_file_path)
@@ -114,14 +127,9 @@ class FetchDocsJob:
             )
         )
 
-        # fetch and process all children
-        for (__remote_file_path, __out_file_path) in links:
-            try:
-                self._fetch_and_process_file(__remote_file_path, __out_file_path, results, level + 1)
-            except Exception as e:
-                logger.warning(f"Failed to fetch supplemental '{__remote_file_path}' for '{self._config.name}': {e}")
+        return links
 
-    def _process_file(self, file: ContentFile) -> Tuple[bytes, List[Tuple[str, str]]]:
+    def _process_file(self, file: ContentFile, remote_file_path: str) -> Tuple[bytes, List[str]]:
         # if the file is not a markdown file, return the content as-is
         if not file.path.lower().endswith(".md"):
             return (file.decoded_content, [])
@@ -148,9 +156,7 @@ class FetchDocsJob:
             # 
             # NOTE: make sure to never use it as a context manager or any of
             # its functionality, as it will interfere with the renderer context
-            link_loader = _MarkdownLinkCollector(
-                lambda p: os.path.join(self._config.name, f"{p}".replace("/", "__"))
-            )
+            link_loader = _MarkdownLinkCollector(remote_file_path, self._output_path)
 
             # collect and modify all links in the document
             doc = link_loader.render(doc)
@@ -324,14 +330,16 @@ class FetchDocsJob:
 
 class _MarkdownLinkCollector(BaseRenderer):
     _generate_link: Callable[[str], str]
-    _links: List[Tuple[str, str]]
+    _links: List[str]
 
-    def __init__(self, generate_link: Callable[[str], str]) -> None:
+    def __init__(self, source_path: str, generate_link: Callable[[str], str]) -> None:
         # make sure we don't change the renderer's tokens, as supported tokens
         # are managed globally, which will also interfere with the MarkdownRenderer.
         super().__init__()
         self._links = []
         self._generate_link = generate_link
+        self._source_dir = posixpath.dirname(source_path)
+        self._output_dir = posixpath.dirname(generate_link(source_path)) or "."
         # tokens the MarkdownRenderer adds on top of the BaseRenderer's
         self.render_map["BlankLine"] = self.render_blank_line
         self.render_map["HtmlBlock"] = self.render_html
@@ -346,7 +354,7 @@ class _MarkdownLinkCollector(BaseRenderer):
         return token
     
     @property
-    def links(self) -> List[Tuple[str, str]]:
+    def links(self) -> List[str]:
         return self._links
 
     def render_image(self, token: mistletoe.span_token.Image) -> mistletoe.span_token.Image:
@@ -375,16 +383,15 @@ class _MarkdownLinkCollector(BaseRenderer):
         return token
 
     def _collect_link(self, link_url: str) -> str:
-        # only fetch relative links to files: leave absolute URLs (http:, mailto:, ...),
-        # protocol-relative URLs and anchors within the page unchanged
-        if urlparse(link_url).scheme or link_url.startswith(("//", "#")):
+        url = urlparse(link_url)
+        if url.scheme or url.netloc or not url.path or url.path.startswith("/") or "\\" in url.path:
             return link_url
 
-        out_link = self._generate_link(link_url)
-
-        self._links.append((link_url, out_link))
-
-        return out_link
+        # Resolve against the source document, then link relative to the generated one.
+        remote_path = posixpath.normpath(posixpath.join(self._source_dir, url.path))
+        self._links.append(remote_path)
+        relative_path = posixpath.relpath(self._generate_link(remote_path), self._output_dir)
+        return url._replace(path=relative_path).geturl()
 
 def format_response_areas(areas: List[str]) -> str:
     out = []
